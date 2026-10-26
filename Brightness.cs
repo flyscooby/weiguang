@@ -28,6 +28,8 @@ static partial class Native {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string className,string title);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr handle,int command);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr handle,uint message,IntPtr wParam,IntPtr lParam);
+    public const uint OpenPanelMessage=0x8001;
 }
 
 sealed partial class Display : IDisposable {
@@ -120,7 +122,7 @@ static class Program {
         }
         bool first;
         using(var singleton=new System.Threading.Mutex(true,"Local\\ScreenComfortControl",out first)) {
-            if(!first) { IntPtr window=Native.FindWindow(null,"微光 · 屏幕舒适控制"); if(window!=IntPtr.Zero) { Native.ShowWindow(window,9); Native.ShowWindow(window,5); Native.SetForegroundWindow(window); } return; }
+            if(!first) { IntPtr window=Native.FindWindow(null,"微光 · 屏幕舒适控制"); if(window!=IntPtr.Zero) Native.PostMessage(window,Native.OpenPanelMessage,IntPtr.Zero,IntPtr.Zero); return; }
             try { Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false); Application.Run(new BrightnessWindow()); }
             finally { singleton.ReleaseMutex(); }
         }

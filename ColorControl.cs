@@ -28,6 +28,8 @@ public class ScreenSnapshot {
     public uint[] Gains;
     public bool HasContrast,HasPreset;
     public uint Contrast,Preset;
+    public bool KeepApplied;
+    public ComfortProfile Applied;
 }
 public class ComfortProfile {
     public int Brightness=50, Warmth=5000, Blue=10, Contrast=-1;
@@ -35,6 +37,7 @@ public class ComfortProfile {
     public void Validate() { Brightness=Math.Max(0,Math.Min(100,Brightness)); Warmth=Math.Max(3500,Math.Min(6500,Warmth)); Blue=Math.Max(0,Math.Min(40,Blue)); Contrast=Math.Max(-1,Math.Min(100,Contrast)); }
 }
 public class ComfortSettings {
+    public bool TrayHintShown;
     public ComfortProfile Eye=new ComfortProfile();
     public ComfortProfile Night=new ComfortProfile { Brightness=20,Warmth=3800,Blue=20 };
     public static string FilePath=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"comfort-settings.xml");
@@ -45,6 +48,7 @@ public class ComfortSettings {
 }
 
 sealed partial class Display {
+    internal static string DataDirectory=AppDomain.CurrentDomain.BaseDirectory;
     public string Identity;
     public bool HasRgb,HasContrast;
     public uint[] Gains=new uint[3], GainMin=new uint[3],GainMax=new uint[3];
@@ -54,17 +58,24 @@ sealed partial class Display {
     public bool HasChanges { get { return Baseline!=null; } }
     public int ContrastPercent { get { return ContrastMax>ContrastMin?(int)Math.Round(100.0*(ContrastValue-ContrastMin)/(ContrastMax-ContrastMin)):0; } }
     string RecoveryPath {
-        get { using(var hash=SHA256.Create()) { string key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(Identity))).Replace("-",""); return Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"recovery",key+".xml"); } }
+        get { using(var hash=SHA256.Create()) { string key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(Identity))).Replace("-",""); return Path.Combine(DataDirectory,"recovery",key+".xml"); } }
     }
     public void InitializeColor() {
         HasRgb=WmiPath==null;
         if(HasRgb) for(int i=0;i<3;i++) { if(!Native.GetMonitorRedGreenOrBlueGain(Handle,i,out GainMin[i],out Gains[i],out GainMax[i]) || GainMax[i]<=GainMin[i] || Gains[i]<GainMin[i] || Gains[i]>GainMax[i]) HasRgb=false; }
         HasContrast=WmiPath==null && Native.GetMonitorContrast(Handle,out ContrastMin,out ContrastValue,out ContrastMax) && ContrastMax>ContrastMin;
+        if(LoadBaseline()) {
+            if(!Baseline.KeepApplied) RestoreOriginal();
+            else if(Baseline.Applied!=null) { Baseline.Applied.Validate(); Warmth=Baseline.Applied.Warmth; Blue=Baseline.Applied.Blue; Mode="已保存"; }
+        }
+    }
+    internal bool LoadBaseline() {
         if(File.Exists(RecoveryPath)) {
             using(var f=File.OpenRead(RecoveryPath)) Baseline=(ScreenSnapshot)new XmlSerializer(typeof(ScreenSnapshot)).Deserialize(f);
             if(Baseline.Identity!=Identity) { Baseline=null; throw new Exception("恢复记录与显示器不匹配。"); }
-            RestoreOriginal();
+            return true;
         }
+        return false;
     }
     public ScreenSnapshot Capture() {
         Read(); var s=new ScreenSnapshot { Identity=Identity,Brightness=Current,HasContrast=HasContrast };
@@ -79,6 +90,12 @@ sealed partial class Display {
         if(File.Exists(RecoveryPath)) throw new Exception("存在未恢复的屏幕记录，请先恢复原始设置。");
         File.Move(RecoveryPath+".tmp",RecoveryPath); Baseline=s;
     }
+    void WriteBaseline() {
+        Directory.CreateDirectory(Path.GetDirectoryName(RecoveryPath));
+        using(var f=File.Create(RecoveryPath+".tmp")) new XmlSerializer(typeof(ScreenSnapshot)).Serialize(f,Baseline);
+        if(File.Exists(RecoveryPath)) File.Replace(RecoveryPath+".tmp",RecoveryPath,null);
+        else File.Move(RecoveryPath+".tmp",RecoveryPath);
+    }
     public static double[] ColorFactors(int kelvin,int blue) {
         kelvin=Math.Max(3500,Math.Min(6500,kelvin)); blue=Math.Max(0,Math.Min(40,blue));
         // Deliberately approximate warm-white control, not a calibrated CCT measurement.
@@ -90,7 +107,10 @@ sealed partial class Display {
         if(!HasRgb && (profile.Warmth<6500 || profile.Blue>0)) throw new Exception("此屏幕不支持 RGB 调节，未应用该颜色模式。");
         var before=Capture(); bool newBaseline=Baseline==null;
         if(newBaseline) SaveBaseline(before);
+        bool wasKept=Baseline.KeepApplied; var previousProfile=Baseline.Applied;
         try {
+            // Mark the transaction unfinished before any hardware write.
+            Baseline.KeepApplied=false; WriteBaseline();
             Set(profile.Brightness);
             if(HasRgb) {
                 var f=ColorFactors(profile.Warmth,profile.Blue); var expected=new uint[3];
@@ -103,9 +123,10 @@ sealed partial class Display {
                 uint lo,hi; if(!Native.GetMonitorContrast(Handle,out lo,out ContrastValue,out hi) || ContrastValue!=contrast) throw new Exception("显示器未确认对比度。");
             }
             Read(); if(Math.Abs(Percent-profile.Brightness)>1) throw new Exception("显示器未确认目标亮度。");
+            Baseline.Applied=profile.Copy(); Baseline.KeepApplied=true; WriteBaseline();
             Warmth=profile.Warmth; Blue=profile.Blue;
         } catch(Exception failure) {
-            try { RestoreSnapshot(before); if(newBaseline) { File.Delete(RecoveryPath); Baseline=null; } }
+            try { RestoreSnapshot(before); if(newBaseline) { File.Delete(RecoveryPath); Baseline=null; } else { Baseline.KeepApplied=wasKept; Baseline.Applied=previousProfile; WriteBaseline(); } }
             catch(Exception rollback) { throw new Exception("设置未完成，恢复也未完成。请点击恢复原始设置。"+failure.Message+" / "+rollback.Message); }
             throw new Exception("设置未完成，已回退。"+failure.Message);
         }
@@ -139,6 +160,6 @@ sealed partial class Display {
         if(s.Gains!=null) for(int i=0;i<3;i++) { uint lo,hi; if(!Native.GetMonitorRedGreenOrBlueGain(Handle,i,out lo,out Gains[i],out hi) || Gains[i]!=s.Gains[i]) throw new Exception("原始颜色恢复未确认。"); }
     }
     public void RestoreOriginal() {
-        if(Baseline==null) return; RestoreSnapshot(Baseline); File.Delete(RecoveryPath); Baseline=null; Warmth=6500; Blue=0; Mode="原始";
+        if(Baseline==null) return; Baseline.KeepApplied=false; WriteBaseline(); RestoreSnapshot(Baseline); File.Delete(RecoveryPath); Baseline=null; Warmth=6500; Blue=0; Mode="原始";
     }
 }

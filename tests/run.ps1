@@ -8,4 +8,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
     & '.\test-results\UIReview.exe' (Join-Path $projectRoot 'test-results\ui-preview.png')
     if ($LASTEXITCODE -ne 0) { throw 'UI checks failed.' }
+    & $compiler /nologo /target:exe /main:LifecycleReview /win32icon:brightness.ico /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /out:test-results\LifecycleReview.exe tests\LifecycleReview.cs Brightness.cs ColorControl.cs ComfortWindow.cs
+    if ($LASTEXITCODE -ne 0) { throw 'Lifecycle test compilation failed.' }
+    & '.\test-results\LifecycleReview.exe'
+    if ($LASTEXITCODE -ne 0) { throw 'Lifecycle checks failed.' }
 } finally { Pop-Location }
