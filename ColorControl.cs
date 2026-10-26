@@ -30,6 +30,7 @@ public class ScreenSnapshot {
     public uint Contrast,Preset;
     public bool KeepApplied;
     public ComfortProfile Applied;
+    public DateTime PauseUntilUtc,ManualUntilUtc;
 }
 public class ComfortProfile {
     public int Brightness=50, Warmth=5000, Blue=10, Contrast=-1;
@@ -38,11 +39,13 @@ public class ComfortProfile {
 }
 public class ComfortSettings {
     public bool TrayHintShown;
+    public bool ScheduleEnabled,ResumeOnWake=true;
+    public int DayStart=480,NightStart=1260,TransitionMinutes=30;
     public ComfortProfile Eye=new ComfortProfile();
     public ComfortProfile Night=new ComfortProfile { Brightness=20,Warmth=3800,Blue=20 };
     public static string FilePath=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"comfort-settings.xml");
     public static ComfortSettings Load() {
-        try { using(var f=File.OpenRead(FilePath)) { var s=(ComfortSettings)new XmlSerializer(typeof(ComfortSettings)).Deserialize(f); if(s.Eye==null || s.Night==null) return new ComfortSettings(); s.Eye.Validate(); s.Night.Validate(); return s; } } catch { return new ComfortSettings(); }
+        try { using(var f=File.OpenRead(FilePath)) { var s=(ComfortSettings)new XmlSerializer(typeof(ComfortSettings)).Deserialize(f); if(s.Eye==null || s.Night==null) return new ComfortSettings(); s.Eye.Validate(); s.Night.Validate(); SchedulePlan.Validate(s); return s; } } catch { return new ComfortSettings(); }
     }
     public void Save() { using(var f=File.Create(FilePath+".tmp")) new XmlSerializer(typeof(ComfortSettings)).Serialize(f,this); if(File.Exists(FilePath)) File.Replace(FilePath+".tmp",FilePath,null); else File.Move(FilePath+".tmp",FilePath); }
 }
@@ -66,7 +69,7 @@ sealed partial class Display {
         HasContrast=WmiPath==null && Native.GetMonitorContrast(Handle,out ContrastMin,out ContrastValue,out ContrastMax) && ContrastMax>ContrastMin;
         if(LoadBaseline()) {
             if(!Baseline.KeepApplied) RestoreOriginal();
-            else if(Baseline.Applied!=null) { Baseline.Applied.Validate(); Warmth=Baseline.Applied.Warmth; Blue=Baseline.Applied.Blue; Mode="已保存"; }
+            else if(Baseline.Applied!=null) { Baseline.Applied.Validate(); Warmth=Baseline.PauseUntilUtc>DateTime.MinValue?6500:Baseline.Applied.Warmth; Blue=Baseline.PauseUntilUtc>DateTime.MinValue?0:Baseline.Applied.Blue; Mode=Baseline.PauseUntilUtc>DateTime.MinValue?"暂停":"已保存"; }
         }
     }
     internal bool LoadBaseline() {
@@ -102,12 +105,13 @@ sealed partial class Display {
         double t=(kelvin-3500)/3000.0;
         return new[]{1.0,0.76+0.24*t,(0.52+0.48*t)*(1-blue/100.0)};
     }
-    public void ApplyComfort(ComfortProfile profile) {
+    public void ApplyComfort(ComfortProfile profile,DateTime? manualUntil=null) {
         profile=profile.Copy(); profile.Validate();
         if(!HasRgb && (profile.Warmth<6500 || profile.Blue>0)) throw new Exception("此屏幕不支持 RGB 调节，未应用该颜色模式。");
         var before=Capture(); bool newBaseline=Baseline==null;
         if(newBaseline) SaveBaseline(before);
         bool wasKept=Baseline.KeepApplied; var previousProfile=Baseline.Applied;
+        DateTime previousPause=Baseline.PauseUntilUtc,previousManual=Baseline.ManualUntilUtc;
         try {
             // Mark the transaction unfinished before any hardware write.
             Baseline.KeepApplied=false; WriteBaseline();
@@ -123,10 +127,10 @@ sealed partial class Display {
                 uint lo,hi; if(!Native.GetMonitorContrast(Handle,out lo,out ContrastValue,out hi) || ContrastValue!=contrast) throw new Exception("显示器未确认对比度。");
             }
             Read(); if(Math.Abs(Percent-profile.Brightness)>1) throw new Exception("显示器未确认目标亮度。");
-            Baseline.Applied=profile.Copy(); Baseline.KeepApplied=true; WriteBaseline();
+            Baseline.Applied=profile.Copy(); Baseline.KeepApplied=true; Baseline.PauseUntilUtc=DateTime.MinValue; if(manualUntil.HasValue) Baseline.ManualUntilUtc=manualUntil.Value; WriteBaseline();
             Warmth=profile.Warmth; Blue=profile.Blue;
         } catch(Exception failure) {
-            try { RestoreSnapshot(before); if(newBaseline) { File.Delete(RecoveryPath); Baseline=null; } else { Baseline.KeepApplied=wasKept; Baseline.Applied=previousProfile; WriteBaseline(); } }
+            try { RestoreSnapshot(before); if(newBaseline) { File.Delete(RecoveryPath); Baseline=null; } else { Baseline.KeepApplied=wasKept; Baseline.Applied=previousProfile; Baseline.PauseUntilUtc=previousPause; Baseline.ManualUntilUtc=previousManual; WriteBaseline(); } }
             catch(Exception rollback) { throw new Exception("设置未完成，恢复也未完成。请点击恢复原始设置。"+failure.Message+" / "+rollback.Message); }
             throw new Exception("设置未完成，已回退。"+failure.Message);
         }
@@ -162,4 +166,12 @@ sealed partial class Display {
     public void RestoreOriginal() {
         if(Baseline==null) return; Baseline.KeepApplied=false; WriteBaseline(); RestoreSnapshot(Baseline); File.Delete(RecoveryPath); Baseline=null; Warmth=6500; Blue=0; Mode="原始";
     }
+    public void PauseComfort(DateTime untilUtc) {
+        if(Baseline==null || Baseline.Applied==null) throw new Exception("请先应用一组设置，再使用临时暂停。");
+        var before=Capture(); var previous=Baseline.PauseUntilUtc;
+        try { Baseline.KeepApplied=false; WriteBaseline(); RestoreSnapshot(Baseline); Baseline.PauseUntilUtc=untilUtc; Baseline.KeepApplied=true; WriteBaseline(); Warmth=6500; Blue=0; Mode="暂停"; }
+        catch { try { RestoreSnapshot(before); Baseline.PauseUntilUtc=previous; Baseline.KeepApplied=true; WriteBaseline(); } catch {} throw; }
+    }
+    public void RestorePausedScreen() { if(Baseline!=null) { RestoreSnapshot(Baseline); Warmth=6500; Blue=0; Mode="暂停"; } }
+    public void HoldManual(DateTime untilUtc) { if(Baseline!=null) { Baseline.ManualUntilUtc=untilUtc; WriteBaseline(); } }
 }

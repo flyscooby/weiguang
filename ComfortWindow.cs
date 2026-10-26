@@ -116,7 +116,7 @@ class SmoothSlider : Control {
     }
 }
 
-sealed class BrightnessWindow : Form {
+sealed partial class BrightnessWindow : Form {
     readonly DisplayPicker screens=new DisplayPicker(); readonly SoftButton refresh=new SoftButton();
     readonly Label number=new Label(),warmNumber=new Label(),blueNumber=new Label(),contrastNumber=new Label(),status=new Label(),deviceInfo=new Label();
     readonly SmoothSlider slider=new SmoothSlider(),warmSlider=new SmoothSlider(),blueSlider=new SmoothSlider(),contrastSlider=new SmoothSlider();
@@ -181,6 +181,7 @@ sealed class BrightnessWindow : Form {
         menu.Items.Add("夜间模式",null,async delegate { await ApplyMode("夜间",settings.Night); });
         menu.Items.Add("重新应用已保存设置",null,async delegate { await ReapplySaved(); });
         menu.Items.Add("恢复当前屏幕原始设置",null,async delegate { await RestoreCurrent(); });
+        InitializeAutomation(menu);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("保持设置并退出",null,async delegate { await RequestExit(false); });
         menu.Items.Add("恢复所有屏幕并退出",null,async delegate { await RequestExit(true); });
@@ -195,11 +196,11 @@ sealed class BrightnessWindow : Form {
             e.Cancel=true; Hide();
             if(!settings.TrayHintShown) { settings.TrayHintShown=true; try { settings.Save(); } catch {} tray.ShowBalloonTip(5000,"微光仍在后台运行","双击托盘图标打开。右键可选择保持设置并退出，或恢复原始设置并退出。",ToolTipIcon.Info); }
         };
-        FormClosed+=delegate { debounce.Dispose(); restTimer.Dispose(); tray.Dispose(); foreach(var d in displays) d.Dispose(); };
+        FormClosed+=delegate { StopAutomation(); debounce.Dispose(); restTimer.Dispose(); tray.Dispose(); if(!busy && !loading) foreach(var d in displays) d.Dispose(); };
         SetEnabled(false);
     }
     void SetupMode(SoftButton b,string title,string subtitle,int x,int y) { b.Text=title; b.Subtitle=subtitle; b.Location=new Point(x,y); b.Size=new Size(268,88); b.Font=new Font(Font.FontFamily,13,FontStyle.Bold); Controls.Add(b); actions.Add(b); }
-    Display CurrentDisplay { get { return screens.SelectedIndex<0?null:displays[screens.SelectedIndex]; } }
+    Display CurrentDisplay { get { return screens.SelectedIndex<0 || screens.SelectedIndex>=displays.Count?null:displays[screens.SelectedIndex]; } }
     protected override void WndProc(ref Message message) {
         if(message.Msg==Native.OpenPanelMessage) { ShowPanel(); return; }
         base.WndProc(ref message);
@@ -238,7 +239,7 @@ sealed class BrightnessWindow : Form {
         contrastSlider.Value=d.ContrastPercent; contrastNumber.Text=d.HasContrast?d.ContrastPercent+"%":"—";
         eyeButton.Selected=d.Mode=="护眼"; nightButton.Selected=d.Mode=="夜间"; restoreButton.Selected=!d.HasChanges;
         eyeButton.Invalidate(); nightButton.Invalidate(); restoreButton.Invalidate(); syncing=false;
-        tray.Text="微光 · "+d.Percent+"% · "+(d.HasRgb?d.Warmth+" K":"亮度调节");
+        tray.Text="微光 · "+d.Percent+"% · "+(d.HasRgb?d.Warmth+" K":"亮度调节"); UpdateAutomationStatus();
     }
     ComfortProfile ReadProfile() { return new ComfortProfile { Brightness=slider.Value,Warmth=warmSlider.Value,Blue=blueSlider.Value,Contrast=CurrentDisplay!=null && CurrentDisplay.HasContrast?contrastSlider.Value:-1 }; }
     void QueueChange() { if(busy || loading || syncing) return; debounce.Stop(); debounce.Start(); }
@@ -249,30 +250,35 @@ sealed class BrightnessWindow : Form {
     async Task<bool> ApplyMode(string name,ComfortProfile profile) {
         if(busy || loading || closing || CurrentDisplay==null) return false; debounce.Stop(); busy=true; SetEnabled(false); var d=CurrentDisplay; status.Text="正在应用"+name+"：亮度、暖色与蓝色通道…";
         try {
-            await Task.Run(()=>d.ApplyComfort(profile)); d.Mode=name; RefreshValues();
+            DateTime manualUntil=settings.ScheduleEnabled?SchedulePlan.NextBoundary(settings,DateTime.Now).ToUniversalTime():DateTime.MinValue;
+            await Task.Run(()=>d.ApplyComfort(profile,manualUntil)); heldScreens.Remove(d.Identity); retryAfter.Remove(d.Identity); d.Mode=name; RefreshValues(); UpdateAutomationStatus();
             if(name=="护眼" || name=="夜间") restReminder.Checked=true;
             status.Text=name+"已生效并保存 · "+d.Percent+"% · 暖色参考 "+d.Warmth+" K · 蓝色额外衰减 "+d.Blue+"%\r\n点击 X 留在托盘；选择保持设置并退出后，无需后台运行。";
             return true;
         } catch(Exception ex) { RefreshValues(); status.Text=ex.Message; return false; }
-        finally { busy=false; SetEnabled(true); }
+        finally { busy=false; SetEnabled(true); UpdateAutomationStatus(); }
     }
     async Task RestoreCurrent() {
         if(busy || loading || CurrentDisplay==null) return; debounce.Stop(); busy=true; SetEnabled(false); var d=CurrentDisplay;
-        try { await Task.Run(()=>d.RestoreOriginal()); restReminder.Checked=false; RefreshValues(); status.Text="已恢复原始亮度、RGB 颜色和对比度。"; } catch(Exception ex) { status.Text="恢复未完成："+ex.Message; }
+        try { await Task.Run(()=>d.RestoreOriginal()); heldScreens.Add(d.Identity); restReminder.Checked=false; RefreshValues(); status.Text="已恢复原始亮度、RGB 颜色和对比度；本次运行中暂停该屏幕的定时调节。"; } catch(Exception ex) { status.Text="恢复未完成："+ex.Message; }
         finally { busy=false; SetEnabled(true); }
     }
-    async Task Scan() {
+    async Task Scan(bool reapply=false) {
         if(busy || loading) return; loading=true; debounce.Stop(); SetEnabled(false); status.Text="正在检测亮度与颜色控制能力…";
         try {
             string previous=CurrentDisplay==null?null:CurrentDisplay.Identity;
             foreach(var d in displays) d.Dispose(); displays.Clear(); screens.Items.Clear(); screens.SelectedIndex=-1;
             string notes=""; displays=await Task.Run(()=>Display.Find(out notes));
-            await Task.Run(()=>{ var valid=new List<Display>(); foreach(var d in displays) { try { d.InitializeColor(); valid.Add(d); } catch(Exception ex) { notes+="\r\n"+d.Name+"："+ex.Message; d.Dispose(); } } displays=valid; });
+            await Task.Run(()=>{ var valid=new List<Display>(); foreach(var d in displays) { try { d.InitializeColor(); valid.Add(d); } catch(Exception ex) { notes+="\r\n"+d.Name+"："+ex.Message; recoveryIncomplete=true; d.Dispose(); } } displays=valid; });
+            if(reapply && settings.ResumeOnWake) await Task.Run(()=>{ foreach(var d in displays) { try { if(d.Baseline!=null && d.Baseline.Applied!=null) { if(d.Baseline.PauseUntilUtc>DateTime.UtcNow) d.RestorePausedScreen(); else { var target=settings.ScheduleEnabled && d.Baseline.ManualUntilUtc<=DateTime.UtcNow?SchedulePlan.At(settings,DateTime.Now):d.Baseline.Applied.Copy(); if(!d.HasRgb) { target.Warmth=6500; target.Blue=0; } d.ApplyComfort(target); } } } catch(Exception ex) { notes+="\r\n"+d.Name+"：恢复待重试，"+ex.Message; recoveryIncomplete=true; } } });
             foreach(var d in displays) screens.Items.Add(d);
             if(displays.Count>0) { int selected=displays.FindIndex(d=>d.Identity==previous); screens.SelectedIndex=selected<0?0:selected; status.Text=CurrentDisplay.HasChanges?"已保留上次调节与原始恢复记录。点击 X 到托盘；可保持效果完全退出。":CurrentDisplay.HasRgb?"显示器已连接 · 支持真实硬件亮度与 RGB 调节。选择模式即可一键应用。":"显示器支持亮度，未提供 RGB 接口；颜色模式不可用。"; }
             else status.Text="未找到可调节的屏幕，请检查 DDC/CI 或显示器连接。";
             if(!String.IsNullOrWhiteSpace(notes)) status.Text+="\r\n"+notes.Trim();
-        } catch(Exception ex) { status.Text="检测未完成："+ex.Message; }
-        finally { loading=false; SetEnabled(true); }
+        } catch(Exception ex) { recoveryIncomplete=true; status.Text="检测未完成："+ex.Message; }
+        finally { loading=false; SetEnabled(true); UpdateAutomationStatus(); }
     }
 }
+
+
+
