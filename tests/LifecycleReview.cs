@@ -11,8 +11,12 @@ static class LifecycleReview {
         string temp=Path.Combine(Path.GetTempPath(),"WeiguangTests-"+Guid.NewGuid()); Directory.CreateDirectory(temp);
         try {
             ComfortSettings.FilePath=Path.Combine(temp,"comfort-settings.xml"); Display.DataDirectory=temp;
-            var settings=new ComfortSettings { TrayHintShown=true }; settings.Eye.Brightness=43; settings.Save(); settings.Night.Brightness=17; settings.Save();
+            var settings=new ComfortSettings { TrayHintShown=true,RestReminderEnabled=true,RestMinutes=35,StartWithWindows=false,PerceptualBrightness=true }; settings.Eye.Brightness=43; settings.Save(); settings.Night.Brightness=17; settings.Save();
             Assert(ComfortSettings.Load().Eye.Brightness==43 && ComfortSettings.Load().Night.Brightness==17,"Preset persistence failed");
+            Assert(ComfortSettings.Load().RestReminderEnabled && ComfortSettings.Load().RestMinutes==35 && ComfortSettings.Load().PerceptualBrightness,"Reminder and preference persistence failed");
+            File.WriteAllText(ComfortSettings.FilePath,"<ComfortSettings><broken");
+            Assert(ComfortSettings.Load().Eye.Brightness==43,"Backup settings fallback failed");
+            settings.Eye.Brightness=1; settings.Eye.Validate(); Assert(settings.Eye.Brightness==ComfortProfile.MinBrightness,"Minimum brightness floor failed");
             var d=new Display { Identity="test-monitor" };
             d.Baseline=new ScreenSnapshot { Identity=d.Identity,Brightness=80,Gains=new uint[]{100,100,87},KeepApplied=true,Applied=new ComfortProfile { Brightness=23,Warmth=4000,Blue=12 } };
             var write=typeof(Display).GetMethod("WriteBaseline",BindingFlags.Instance|BindingFlags.NonPublic); write.Invoke(d,null);

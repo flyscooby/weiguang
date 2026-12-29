@@ -10,7 +10,7 @@ static class HardwareReview {
         List<Display> displays=null; Display d=null; ScreenSnapshot before=null;
         try {
             string notes; displays=Display.Find(out notes); Assert(displays.Count>0,"No supported display"); d=displays[0]; d.InitializeColor(); before=d.Capture();
-            var profile=new ComfortProfile { Brightness=d.Percent>0?d.Percent-1:1,Warmth=6500,Blue=0,Contrast=-1 };
+            var profile=new ComfortProfile { Brightness=Math.Max(ComfortProfile.MinBrightness,d.Percent>0?d.Percent-1:1),Warmth=6500,Blue=0,Contrast=-1 };
             var manual=DateTime.UtcNow.AddHours(1); d.ApplyComfort(profile,manual); var applied=d.Capture();
             d.PauseComfort(DateTime.UtcNow.AddMinutes(10)); Assert(Same(d.Capture(),before),"Pause did not restore original hardware state");
             Assert(d.Baseline.Applied.Brightness==profile.Brightness && d.Baseline.PauseUntilUtc>DateTime.UtcNow,"Pause lost resume target");
